@@ -200,6 +200,7 @@ static NSString *identity(Display screen) {
 
 #import "Windows.m"
 #import "Spaces.m"
+#import "Interface.m"
 
 @interface App : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(strong) NSArray<Placement *> *pending, *layout;
@@ -212,7 +213,7 @@ static NSString *identity(Display screen) {
 @property(strong) id<NSObject> activity;
 @property(strong) SpaceSwitcher *spaces;
 @property(strong) NSWindow *setup;
-@property(strong) NSArray<NSButton *> *boxes;
+@property(strong) MonitorMap *map;
 @property(strong) NSTimer *gate;
 @property(strong) NSDate *startedAt;
 @property(copy) NSString *waiting, *logged;
@@ -263,14 +264,24 @@ static const NSTimeInterval startTimeout = 10;
 
 - (void)show:(NSString *)message {
     if (_gate) message = _waiting;
-    if (![message isEqual:_status.title]) logEvent(@"Status: %@", message);
-    _status.title = message;
+    BOOL changed = ![message isEqual:_status.title];
+    if (changed) logEvent(@"Status: %@", message);
+    if (!_item) return NSLog(@"%@", message);
+    BOOL mirrored = _ready && !_pending;
+    if (changed) {
+        _status.title = message;
+        NSColor *light = _gate ? NSColor.systemOrangeColor : !_pairs ? NSColor.tertiaryLabelColor :
+            (mirrored && !_failed ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
+        _status.view = menuHeader(message, light);
+        _toggle.image = symbol(_gate ? @"xmark" : _pairs ? @"stop.fill" : @"play.fill");
+        _item.button.image = symbol(_gate ? @"lock.display" : mirrored ? @"display.2" : @"display");
+    }
     _item.button.toolTip = message;
-    _item.button.title = _gate ? @"KVM ?" : (_ready && !_pending ?
+    _item.button.accessibilityLabel = [@"KVMory: " stringByAppendingString:message];
+    _item.button.title = _gate ? @"KVM ?" : (mirrored ?
         [NSString stringWithFormat:@"KVM %lu/%lu", (unsigned long)_pairs.count, (unsigned long)_pairs.count] :
-        (_pairs ? @"KVM ..." : @"KVM"));
+        (_pairs ? @"KVM …" : @"KVM"));
     _toggle.title = _gate ? @"Cancel" : (_pairs ? @"Stop" : @"Start");
-    if (!_item) NSLog(@"%@", message);
 }
 
 // Where the screens KVMory doesn't manage are, including the built-in display.
@@ -407,14 +418,7 @@ static NSString *nameOf(NSString *key) {
 }
 
 - (void)chooseMonitors:(id)sender {
-    if (_pairs || _gate) {
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = @"Stop KVMory first";
-        alert.informativeText = @"Monitors can only be chosen while KVMory is stopped.";
-        [NSApp activate];
-        [alert runModal];
-        return;
-    }
+    if (_pairs || _gate) return;
     if (_setup) {
         [NSApp activate];
         return [_setup makeKeyAndOrderFront:nil];
@@ -423,6 +427,8 @@ static NSString *nameOf(NSString *key) {
         ?: [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSString *> *details = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSValue *> *screens = [NSMutableDictionary dictionary];
+    _map = [MonitorMap new];
     for (NSScreen *screen in NSScreen.screens) {
         Display id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
         NSString *key = identity(id);
@@ -430,52 +436,39 @@ static NSString *nameOf(NSString *key) {
         names[key] = screen.localizedName;
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
         CGRect b = CGDisplayBounds(id);
-        details[key] = [NSString stringWithFormat:@"%.0f×%.0f, %zu×%zu pixels",
-            b.size.width, b.size.height, mode ? CGDisplayModeGetPixelWidth(mode) : 0,
-            mode ? CGDisplayModeGetPixelHeight(mode) : 0];
-        if (mode) CGDisplayModeRelease(mode);
+        screens[key] = [NSValue valueWithRect:b];
+        _map.layoutBounds = NSUnionRect(_map.layoutBounds, b);
+        NSString *size = [NSString stringWithFormat:@"%.0f × %.0f", b.size.width, b.size.height];
+        details[key] = size;
+        if (mode) {
+            size_t width = CGDisplayModeGetPixelWidth(mode), height = CGDisplayModeGetPixelHeight(mode);
+            details[key] = width == b.size.width && height == b.size.height ?
+                [size stringByAppendingString:@" pixels"] :
+                [NSString stringWithFormat:@"%@  ·  %zu × %zu pixels", size, width, height];
+            CGDisplayModeRelease(mode);
+        }
         [keys addObject:key];
     }
-    for (NSString *key in selectedKeys())
+    NSArray *selected = selectedKeys();
+    for (NSString *key in selected)
         if (![keys containsObject:key]) {
             [keys addObject:key];
-            details[key] = @"not connected";
+            details[key] = @"Not connected";
         }
     [NSUserDefaults.standardUserDefaults setObject:names forKey:namesKey];
 
-    NSStackView *stack = [NSStackView new];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 10;
-    stack.edgeInsets = NSEdgeInsetsMake(20, 20, 20, 20);
-    NSTextField *intro = [NSTextField wrappingLabelWithString:
-        @"Choose the monitors connected through the KVM. KVMory keeps a virtual desktop at each one's "
-        @"current resolution, so windows stay put when the KVM switches away. Other monitors are left alone."];
-    intro.preferredMaxLayoutWidth = 420;
-    [stack addArrangedSubview:intro];
     NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
-    NSArray *selected = selectedKeys();
     for (NSString *key in keys) {
-        NSString *title = [NSString stringWithFormat:@"%@ (%@)", names[key] ?: key, details[key]];
-        NSButton *box = [NSButton checkboxWithTitle:title target:nil action:NULL];
+        NSButton *box = [NSButton checkboxWithTitle:@"" target:_map action:@selector(selectionChanged:)];
+        box.tag = boxes.count + 1;
         box.identifier = key;
         box.state = [selected containsObject:key] ? NSControlStateValueOn : NSControlStateValueOff;
         [boxes addObject:box];
-        [stack addArrangedSubview:box];
     }
-    if (!keys.count) [stack addArrangedSubview:[NSTextField labelWithString:@"No external monitors are connected."]];
-    NSButton *save = [NSButton buttonWithTitle:@"Save" target:self action:@selector(saveMonitors:)];
-    save.keyEquivalent = @"\r";
-    [stack addArrangedSubview:save];
-    [stack setCustomSpacing:20 afterView:stack.arrangedSubviews[stack.arrangedSubviews.count - 2]];
-    _boxes = boxes;
-
-    _setup = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 200)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
-    _setup.title = @"KVMory Monitors";
-    _setup.releasedWhenClosed = NO;
+    _map.screens = screens;
+    _map.boxes = boxes;
+    _setup = monitorWindow(_map, names, details, self);
     _setup.delegate = self;
-    _setup.contentView = stack;
     [_setup center];
     [NSApp activate];
     [_setup makeKeyAndOrderFront:nil];
@@ -483,7 +476,7 @@ static NSString *nameOf(NSString *key) {
 
 - (void)saveMonitors:(id)sender {
     NSMutableArray *keys = [NSMutableArray array];
-    for (NSButton *box in _boxes)
+    for (NSButton *box in _map.boxes)
         if (box.state == NSControlStateValueOn) [keys addObject:box.identifier];
     [NSUserDefaults.standardUserDefaults setObject:keys forKey:selectionKey];
     logEvent(@"Chose monitors: %@", [keys componentsJoinedByString:@", "]);
@@ -494,7 +487,7 @@ static NSString *nameOf(NSString *key) {
 - (void)windowWillClose:(NSNotification *)note {
     if (note.object == _setup) {
         _setup = nil;
-        _boxes = nil;
+        _map = nil;
     }
 }
 
@@ -674,10 +667,10 @@ static NSString *nameOf(NSString *key) {
         // moves windows there; keep the layout from before. With one monitor,
         // also keep it while windows are missing, so they're tried again.
         if (connected == self.pairs.count || (connected && !_failed)) _layout = snapshot(_pairs) ?: _layout;
-        NSString *state = _ready ? @"All desktops mirrored at original resolutions" :
-            [NSString stringWithFormat:@"Keeping desktops (monitors: %u/%lu)", connected, (unsigned long)_pairs.count];
-        if (_failed) state = [NSString stringWithFormat:@"%@; %lu windows not restored",
-            _ready ? @"Mirroring" : state, (unsigned long)_failed];
+        NSString *state = _ready ? @"Mirroring at original resolutions" :
+            [NSString stringWithFormat:@"Keeping desktops · %u of %lu connected", connected, (unsigned long)_pairs.count];
+        if (_failed) state = [NSString stringWithFormat:@"%@ · %lu %@ not restored",
+            _ready ? @"Mirroring" : state, (unsigned long)_failed, _failed == 1 ? @"window" : @"windows"];
         return [self show:state];
     }
     [self hold];
@@ -764,16 +757,13 @@ static NSString *nameOf(NSString *key) {
 - (void)explain:(NSArray<NSString *> *)apps verb:(NSString *)verb run:(void (^)(void))action {
     NSString *lower = verb.lowercaseString;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"Allow KVMory in System Settings";
+    alert.messageText = @"Allow Accessibility access";
     alert.informativeText = [NSString stringWithFormat:
-        @"KVMory needs permission to move the windows of %@. macOS doesn't show a prompt for this the first time.\n\n"
-        @"1. Click Open Settings.\n"
-        @"2. Click + below the list of apps and choose KVMory under Recently Requested.\n"
-        @"3. Click Override System Protections and confirm. Or click Choose Apps and add the apps above.\n\n"
-        @"KVMory will %@ as soon as it's allowed. If you %@ anyway, %@",
-        [apps componentsJoinedByString:@", "], lower, lower,
-        [verb isEqual:@"Start"] ? @"those windows end up on the MacBook's built-in display."
-                                : @"macOS decides where those windows go."];
+        @"KVMory needs access to %@ to restore windows or switch Spaces.\n\n"
+        @"In Settings, click + and select KVMory under Recently Requested. Use Choose Apps to allow the apps "
+        @"above, or Override System Protections to allow all apps.\n\n"
+        @"KVMory will %@ automatically once allowed. Without access, some windows or Spaces may not be restored.",
+        [apps componentsJoinedByString:@", "], lower];
     [alert addButtonWithTitle:@"Open Settings"];
     [alert addButtonWithTitle:[verb stringByAppendingString:@" Anyway"]];
     [alert addButtonWithTitle:@"Cancel"];
@@ -791,6 +781,8 @@ static NSString *nameOf(NSString *key) {
 
 - (void)startFailed {
     _item.button.title = @"KVM !";
+    _item.button.image = symbol(@"exclamationmark.triangle");
+    _status.view = menuHeader(_status.title, NSColor.systemOrangeColor);
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"KVMory couldn't start";
     alert.informativeText = _status.title;
@@ -814,15 +806,28 @@ static NSString *nameOf(NSString *key) {
     }];
 }
 
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action != @selector(chooseMonitors:)) return YES;
+    item.toolTip = _pairs || _gate ? @"Stop KVMory before changing monitors." : nil;
+    return !_pairs && !_gate;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    _item.button.imagePosition = NSImageLeading;
     NSMenu *menu = [NSMenu new];
     _status = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
     _toggle = [menu addItemWithTitle:@"Start" action:@selector(toggle:) keyEquivalent:@""];
     _toggle.target = self;
-    [menu addItemWithTitle:@"Choose Monitors…" action:@selector(chooseMonitors:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Accessibility Settings…" action:@selector(openSettings:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Quit KVMory" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *choose = [menu addItemWithTitle:@"Choose Monitors…" action:@selector(chooseMonitors:) keyEquivalent:@","];
+    choose.target = self;
+    choose.image = symbol(@"display.2");
+    NSMenuItem *settings = [menu addItemWithTitle:@"Accessibility Settings…" action:@selector(openSettings:) keyEquivalent:@""];
+    settings.target = self;
+    settings.image = symbol(@"accessibility");
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Quit KVMory" action:@selector(terminate:) keyEquivalent:@"q"].image = symbol(@"power");
     _item.menu = menu;
     logEvent(@"Launched KVMory %@ (pid %d)",
         NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"], getpid());

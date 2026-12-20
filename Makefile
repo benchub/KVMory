@@ -11,7 +11,7 @@ $(app)/Info.plist: Info.plist
 	mkdir -p $(app)
 	cp Info.plist $@
 
-$(bin): main.m Windows.m Spaces.m Makefile
+$(bin): main.m Windows.m Spaces.m Interface.m Makefile
 	mkdir -p $(app)/MacOS
 	xcrun clang -fobjc-arc -Wall -Wextra -O2 -framework Cocoa -framework CoreGraphics -framework ApplicationServices main.m -o $@
 

@@ -13,7 +13,9 @@ name to choose one, `./build.sh "Apple Development: Your Name (TEAMID)"`, or
 
 Run `open KVMory.app`. The first time, KVMory asks which monitors are
 connected through the KVM; change this later with **KVM > Choose
-Monitors…** while stopped. Monitors that aren't chosen are left alone, so a
+Monitors…** while stopped. The numbered preview matches the arrangement of
+your external screens. Click a screen or its row to select it, then click
+**Save**. Monitors that aren't chosen are left alone, so a
 Mac with three external monitors can use KVMory for just the two on the KVM.
 With the chosen monitors connected and extended, choose **KVM > Start**,
 then wait for **KVM n/n** (for example **KVM 2/2**) before moving windows.
