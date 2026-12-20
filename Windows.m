@@ -146,12 +146,13 @@ static NSSet<NSNumber *> *windowNumbers(void) {
     return list ? [NSSet setWithArray:[list valueForKey:@"kCGWindowNumber"]] : nil;
 }
 
-// Mirror followers show their source's windows instead of their own.
+// Mirror followers show their source's windows instead of their own. Returns
+// nil if the displays can't be read.
 static NSSet<NSString *> *onlineDisplays(void) {
     NSMutableSet *keys = [NSMutableSet set];
     Display ids[32];
     uint32_t count = 0;
-    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) return keys;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) return nil;
     for (uint32_t i = 0; i < count; i++) {
         NSString *key = identity(ids[i]);
         if (key && !CGDisplayMirrorsDisplay(ids[i])) [keys addObject:key];
@@ -159,16 +160,29 @@ static NSSet<NSString *> *onlineDisplays(void) {
     return keys;
 }
 
+// Windows the user put away: their app is hidden, or they're minimized. Only
+// windows with a known Accessibility element can be seen to be minimized.
+static BOOL leftAlone(Placement *p) {
+    if ([NSRunningApplication runningApplicationWithProcessIdentifier:p.pid.intValue].hidden) return YES;
+    if (!p.element) return NO;
+    CFTypeRef minimized = NULL;
+    return !AXUIElementCopyAttributeValue((__bridge AXUIElementRef)p.element, kAXMinimizedAttribute, &minimized) &&
+        [CFBridgingRelease(minimized) boolValue];
+}
+
 // Saved windows that macOS moved: visible somewhere else, or on a hidden Space
 // of another display. Minimized windows, hidden apps and the desktop's own
-// other Spaces are left alone. Returns nil if windows can't be read.
-static NSArray<Placement *> *displaced(NSArray<Placement *> *saved, BOOL virtual) {
+// other Spaces are left alone. Returns nil if windows or displays can't be read.
+// Windows whose desktop is briefly offline can't be restored yet but aren't in
+// place either, so they're counted in unavailable. A monitor that is away on
+// Stop is skipped on purpose.
+static NSArray<Placement *> *displaced(NSArray<Placement *> *saved, BOOL virtual, NSUInteger *unavailable) {
     int (*connection)(void) = dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
     CFArrayRef (*displaySpaces)(int) = dlsym(RTLD_DEFAULT, "CGSCopyManagedDisplaySpaces");
     CFArrayRef (*windowSpaces)(int, int, CFArrayRef) = dlsym(RTLD_DEFAULT, "CGSCopySpacesForWindows");
     NSDictionary *frames = visibleFrames();
     NSSet *exists = windowNumbers(), *online = onlineDisplays();
-    if (!frames || !exists) return nil;
+    if (!frames || !exists || !online) return nil;
     NSMutableDictionary *current = [NSMutableDictionary dictionary], *owned = [NSMutableDictionary dictionary];
     if (connection && displaySpaces && windowSpaces) {
         for (NSDictionary *screen in CFBridgingRelease(displaySpaces(connection()))) {
@@ -182,13 +196,17 @@ static NSArray<Placement *> *displaced(NSArray<Placement *> *saved, BOOL virtual
     for (Placement *p in saved) {
         NSValue *now = frames[p.number];
         NSString *key = virtual ? identity(p.pair.desktop.displayID) : p.pair.key;
-        if ((now && CGRectEqualToRect(now.rectValue, p.frame)) || ![exists containsObject:p.number] ||
-            !key || ![online containsObject:key]) continue;
+        if (![exists containsObject:p.number]) continue;
+        if (!key || ![online containsObject:key]) {
+            if (virtual && unavailable && (now || !leftAlone(p))) (*unavailable)++;
+            continue;
+        }
+        if (now && CGRectEqualToRect(now.rectValue, p.frame)) continue;
         p.space = nil;
         if (!now) {
             if (!owned[key]) continue;
             NSArray *spaces = CFBridgingRelease(windowSpaces(connection(), 7, (__bridge CFArrayRef)@[p.number]));
-            if (!spaces.count || [owned[key] intersectsSet:[NSSet setWithArray:spaces]]) continue;
+            if (!spaces.count || [owned[key] intersectsSet:[NSSet setWithArray:spaces]] || leftAlone(p)) continue;
             p.space = current[key];
         }
         [moved addObject:p];
@@ -199,17 +217,23 @@ static NSArray<Placement *> *displaced(NSArray<Placement *> *saved, BOOL virtual
 static void restore(NSArray<Placement *> *saved, BOOL virtual) {
     int (*connection)(void) = dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
     void (*move)(int, CFArrayRef, uint64_t) = dlsym(RTLD_DEFAULT, "CGSMoveWindowsToManagedSpace");
-    NSArray<Placement *> *moving = displaced(saved, virtual);
+    NSArray<Placement *> *moving = displaced(saved, virtual, NULL);
+    // Windows saved without Accessibility can only be seen to be minimized once
+    // found, so look for those on other Spaces before moving them.
+    attach(moving);
     BOOL hidden = NO;
     for (Placement *p in moving) {
-        if (!p.space || !connection || !move) continue;
+        if (!p.space || !connection || !move || leftAlone(p)) continue;
         move(connection(), (__bridge CFArrayRef)@[p.number], p.space.unsignedLongLongValue);
         hidden = YES;
     }
     // Apps may only list a window once it is on a visible Space.
-    if (hidden) [NSThread sleepForTimeInterval:.2];
-    attach(moving);
+    if (hidden) {
+        [NSThread sleepForTimeInterval:.2];
+        attach(moving);
+    }
     for (Placement *p in moving) {
+        if (leftAlone(p)) continue;
         if (!p.element) {
             logEvent(@"Can't restore window %@ of %@: not available through Accessibility", p.number,
                 [NSRunningApplication runningApplicationWithProcessIdentifier:p.pid.intValue].localizedName);
@@ -228,6 +252,7 @@ static void restore(NSArray<Placement *> *saved, BOOL virtual) {
 }
 
 static NSUInteger missing(NSArray<Placement *> *saved, BOOL virtual) {
-    NSArray *moved = displaced(saved, virtual);
-    return moved ? moved.count : saved.count;
+    NSUInteger unavailable = 0;
+    NSArray *moved = displaced(saved, virtual, &unavailable);
+    return moved ? moved.count + unavailable : saved.count;
 }

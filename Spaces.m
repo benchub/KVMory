@@ -74,7 +74,7 @@ static NSArray<NSNumber *> *spacesOf(NSString *display, NSUInteger *current) {
 @interface SpaceSwitcher : NSObject
 @property(strong) NSArray<Pair *> *pairs;
 @property(strong) NSMutableArray *taps, *sources;
-@property BOOL switching;
+@property BOOL switching, dockAllowed;
 @property(strong) id observer;
 @property(copy) NSString *builtInSpace;
 - (void)enableTaps;
@@ -85,6 +85,9 @@ static CGEventRef spaceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
 @implementation SpaceSwitcher
 - (BOOL)startWithPairs:(NSArray<Pair *> *)pairs {
     _pairs = pairs;
+    _switching = NO;
+    _dockAllowed = controlAllowed(@[@"com.apple.dock"], NO);
+    if (!_dockAllowed) logEvent(@"Spaces: no access to the Dock; leaving Control-arrow to macOS");
     if (_taps.count) return YES;
     _taps = [NSMutableArray array];
     _sources = [NSMutableArray array];
@@ -137,6 +140,7 @@ static CGEventRef spaceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
 
 - (void)stop {
     _pairs = nil;
+    _switching = NO;
     if (_observer) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_observer];
     _observer = nil;
     for (id source in _sources) CFRunLoopRemoveSource(CFRunLoopGetMain(), (__bridge CFRunLoopSourceRef)source, kCFRunLoopCommonModes);
@@ -152,41 +156,50 @@ static CGEventRef spaceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     return nil;
 }
 
-- (void)move:(int)step on:(Pair *)pair {
-    NSString *display = identity(pair.desktop.displayID);
+// Each Start creates new pairs. A stale callback mustn't clear a new run's switch.
+- (void)move:(int)step on:(Pair *)pair display:(Display)display {
+    if (![_pairs containsObject:pair]) return;
+    NSString *uuid = _dockAllowed && pair.desktop.displayID == display ? identity(display) : nil;
     NSUInteger current = NSNotFound;
-    NSArray *spaces = display ? spacesOf(display, &current) : nil;
-    if (current == NSNotFound) return logEvent(@"Spaces: can't read the Spaces of display %u", pair.desktop.displayID);
-    NSInteger target = (NSInteger)current + step;
-    if (target < 0 || target >= (NSInteger)spaces.count) return;
-    _switching = YES;
+    NSArray *spaces = uuid ? spacesOf(uuid, &current) : nil;
+    NSInteger target = current == NSNotFound ? -1 : (NSInteger)current + step;
+    if (target < 0 || target >= (NSInteger)spaces.count) {
+        if (current == NSNotFound) logEvent(@"Spaces: can't read the Spaces of display %u", display);
+        _switching = NO;
+        return;
+    }
     CoreDockSendNotification(CFSTR("com.apple.expose.awake"), 0);
-    [self press:target of:spaces.count on:CGDisplayBounds(pair.desktop.displayID) since:NSDate.date];
+    [self press:target of:spaces.count pair:pair display:display on:CGDisplayBounds(display) since:NSDate.date];
 }
 
 // Mission Control takes a moment to build its buttons.
-- (void)press:(NSInteger)target of:(NSUInteger)count on:(CGRect)screen since:(NSDate *)start {
+- (void)press:(NSInteger)target of:(NSUInteger)count pair:(Pair *)pair display:(Display)display
+           on:(CGRect)screen since:(NSDate *)start {
+    if (![_pairs containsObject:pair]) return;
+    BOOL moved = pair.desktop.displayID != display || !CGRectEqualToRect(CGDisplayBounds(display), screen);
     pid_t dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"]
         .firstObject.processIdentifier;
-    id app = dock ? CFBridgingRelease(AXUIElementCreateApplication(dock)) : nil;
+    id app = dock && !moved && _dockAllowed ? CFBridgingRelease(AXUIElementCreateApplication(dock)) : nil;
     NSMutableArray<NSArray *> *lists = [NSMutableArray array];
     if (app) findSpaceButtons(app, screen, 0, lists);
     for (NSArray *buttons in lists) {
         if (buttons.count != count) continue;
         AXError err = AXUIElementPerformAction((__bridge AXUIElementRef)buttons[target], kAXPressAction);
         if (err) logEvent(@"Spaces: pressing Space %ld failed (%d)", (long)target + 1, err);
+        if (err == kAXErrorAPIDisabled) _dockAllowed = NO;
         _switching = NO;
         return;
     }
-    if (start.timeIntervalSinceNow > -missionControlTimeout) {
+    if (!moved && _dockAllowed && start.timeIntervalSinceNow > -missionControlTimeout) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{
-            [self press:target of:count on:screen since:start];
+            [self press:target of:count pair:pair display:display on:screen since:start];
         });
         return;
     }
     NSMutableString *tree = [NSMutableString string];
     if (app) describeTree(app, 0, tree);
-    logEvent(@"Spaces: no list of %lu Spaces in Mission Control on %@. Dock: %@", (unsigned long)count,
+    if (moved) logEvent(@"Spaces: display %u changed while Mission Control opened", display);
+    else logEvent(@"Spaces: no list of %lu Spaces in Mission Control on %@. Dock: %@", (unsigned long)count,
         NSStringFromRect(screen), tree);
     CoreDockSendNotification(CFSTR("com.apple.expose.awake"), 0);
     _switching = NO;
@@ -205,14 +218,18 @@ static CGEventRef spaceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         (kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift);
     if ((key != leftArrow && key != rightArrow) || modifiers != kCGEventFlagMaskControl) return event;
     Pair *pair = [switcher pairAt:CGEventGetLocation(event)];
-    if (!pair) return event;
-    pid_t sender = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
-    NSString *app = [NSRunningApplication runningApplicationWithProcessIdentifier:sender].localizedName;
-    logEvent(@"Spaces: Control-%@ from %@ (pid %d) on display %u", key == leftArrow ? @"Left" : @"Right",
-        app ?: @"keyboard", sender, pair.desktop.displayID);
+    if (!pair || !switcher.dockAllowed) return event;
     if (!CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) && !switcher.switching) {
+        pid_t sender = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
         int step = key == leftArrow ? -1 : 1;
-        dispatch_async(dispatch_get_main_queue(), ^{ [switcher move:step on:pair]; });
+        Display display = pair.desktop.displayID;
+        switcher.switching = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *app = [NSRunningApplication runningApplicationWithProcessIdentifier:sender].localizedName;
+            logEvent(@"Spaces: Control-%@ from %@ (pid %d) on display %u", step < 0 ? @"Left" : @"Right",
+                app ?: @"keyboard", sender, display);
+            [switcher move:step on:pair display:display];
+        });
     }
     return NULL;
 }

@@ -217,7 +217,7 @@ static NSString *identity(Display screen) {
 @property(strong) NSDate *startedAt;
 @property(copy) NSString *waiting, *logged;
 @property NSUInteger attempts, changes;
-@property BOOL ready, established;
+@property BOOL ready, established, restoringOrigins;
 - (void)displaysChanged:(BOOL)done;
 @end
 
@@ -299,11 +299,26 @@ static const NSTimeInterval startTimeout = 10;
     _restores = _settled = 0;
 }
 
-- (void)stop {
+- (BOOL)startupExpired {
+    return !_established && _startedAt.timeIntervalSinceNow <= -startTimeout;
+}
+
+- (void)waitForDisplays:(NSString *)message {
+    [self hold];
+    if (![self startupExpired]) return [self show:message];
+    [self stop];
+    [self show:[NSString stringWithFormat:@"Startup timed out: %@", message]];
+}
+
+- (BOOL)stop {
+    [self endGate];
+    _changes++;
     CGDisplayRemoveReconfigurationCallback(displaysChanged, (__bridge void *)self);
     if (_activity) [NSProcessInfo.processInfo endActivity:_activity];
     _activity = nil;
     NSArray *saved = _pending ?: (_established ? capture(_pairs) : nil);
+    BOOL captureFailed = _established && !saved;
+    if (captureFailed) saved = _layout;
     _pending = _layout = nil;
     _ready = _established = NO;
     // Releasing the sources tears down their temporary mirror sets.
@@ -321,9 +336,17 @@ static const NSTimeInterval startTimeout = 10;
             moved = missing(saved, NO);
             logEvent(@"Restore pass %d: %lu windows not restored", pass, (unsigned long)moved);
         }
-        if (moved) return [self show:@"Stopped; some windows could not be restored"];
+        if (moved) {
+            [self show:@"Stopped; some windows could not be restored"];
+            return NO;
+        }
+    }
+    if (captureFailed) {
+        [self show:@"Stopped; could not read the latest window positions"];
+        return NO;
     }
     [self show:@"Stopped"];
+    return YES;
 }
 
 static NSString *const selectionKey = @"Displays", *const namesKey = @"DisplayNames";
@@ -483,18 +506,24 @@ static NSString *nameOf(NSString *key) {
     _restores = _settled = 0;
     _layout = nil;
     _logged = nil;
-    _startedAt = NSDate.date;
+    _screensOnline = nil;
     _otherOrigins = [self originsOfOthers];
+    if (!_otherOrigins) {
+        _pairs = nil;
+        return [self show:@"Cannot read display positions"];
+    }
     _pending = capture(_pairs);
     if (!_pending) {
         _pairs = nil;
         return [self show:@"Cannot read window positions on this macOS"];
     }
+    _layout = _pending;
     logEvent(@"Starting; captured %lu windows", (unsigned long)_pending.count);
     CGDisplayRegisterReconfigurationCallback(displaysChanged, (__bridge void *)self);
     // App Nap could delay the once-a-second check after a KVM switch.
     _activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                                                              reason:@"Keeping monitors mirrored"];
+    _startedAt = NSDate.date;
     uint32_t slot = 0;
     for (Pair *p in _pairs) {
         if (![p create:++slot]) {
@@ -508,7 +537,28 @@ static NSString *nameOf(NSString *key) {
     [self show:@"Preparing desktops..."];
     // Until the desktops have their resolutions, macOS shows them as it last
     // saw them, which can squeeze windows. Start changing them soon.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ [self sync]; });
+    NSUInteger change = ++_changes;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
+        if (change == self.changes) [self sync];
+    });
+}
+
+// A KVM switch can move only an unselected screen. Remember the transition
+// until the arrangement settles, but accept user edits between switches.
+- (void)noteOnlineScreens:(NSSet<NSString *> *)screens {
+    if ([screens isEqual:_screensOnline]) return;
+    _attempts = 0;
+    [self hold];
+    for (Pair *p in _pairs)
+        if ([screens containsObject:p.key] != [_screensOnline containsObject:p.key]) _restoringOrigins = YES;
+    _screensOnline = screens;
+}
+
+- (BOOL)otherScreensMoved:(NSDictionary<NSString *, NSValue *> *)origins {
+    if (!_restoringOrigins) return NO;
+    for (NSString *key in _otherOrigins)
+        if (origins[key] && ![origins[key] isEqual:_otherOrigins[key]]) return YES;
+    return NO;
 }
 
 - (void)sync {
@@ -518,16 +568,13 @@ static NSString *nameOf(NSString *key) {
     Display ids[32];
     uint32_t count = 0;
     if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess)
-        return [self show:@"Cannot read displays; retrying"];
+        return [self waitForDisplays:@"Cannot read displays"];
     NSMutableDictionary *online = [NSMutableDictionary dictionary];
     for (uint32_t i = 0; i < count; i++) {
         NSString *key = identity(ids[i]);
         if (key) online[key] = @(ids[i]);
     }
-    NSSet *screens = [NSSet setWithArray:online.allKeys];
-    // Each set of screens gets its own tries, so a KVM switch retries a stuck one.
-    if (![screens isEqual:_screensOnline]) _attempts = 0;
-    _screensOnline = screens;
+    [self noteOnlineScreens:[NSSet setWithArray:online.allKeys]];
     NSMutableArray *states = [NSMutableArray array];
     for (Pair *p in _pairs) {
         Display monitor = [online[p.key] unsignedIntValue];
@@ -538,21 +585,19 @@ static NSString *nameOf(NSString *key) {
     if (![summary isEqual:_logged]) logEvent(@"Screens: %@", summary);
     _logged = summary;
     unsigned connected = 0;
-    BOOL needsChange = NO, asleep = NO;
+    BOOL needsChange = NO;
     Pair *mismatch = nil;
     Display unpair = kCGNullDirectDisplay;
     for (Pair *p in _pairs) {
         Display source = p.desktop.displayID;
-        if (!CGDisplayIsOnline(source)) {
-            [self hold];
-            return [self show:@"Waiting for virtual desktops"];
-        }
-        // Sleeping displays report no mirrors until they wake.
-        if (CGDisplayIsAsleep(source)) {
-            asleep = YES;
-            break;
-        }
+        if (!CGDisplayIsOnline(source)) return [self waitForDisplays:@"Waiting for virtual desktops"];
         Display monitor = [online[p.key] unsignedIntValue];
+        if (!monitor && !_established) return [self waitForDisplays:@"Waiting for the chosen monitors"];
+        // Sleeping displays report no mirrors until they wake.
+        if (CGDisplayIsAsleep(source) || (monitor && CGDisplayIsAsleep(monitor))) {
+            _attempts = 0;
+            return [self waitForDisplays:@"Waiting for displays to wake"];
+        }
         if ((monitor && ![p matchesDisplay:monitor]) || ![p prepareDesktop]) {
             mismatch = p;
             if (monitor && CGDisplayMirrorsDisplay(monitor) == source) unpair = monitor;
@@ -566,7 +611,7 @@ static NSString *nameOf(NSString *key) {
     }
     // A saved arrangement can mirror a monitor and its desktop at another
     // resolution, which can't be fixed while they're mirrored. Separate them first.
-    if (unpair && _attempts++ < maxAttempts) {
+    if (unpair && ![self startupExpired] && _attempts++ < maxAttempts) {
         [self hold];
         NSString *what = [NSString stringWithFormat:@"Display %u: stop mirroring", unpair];
         CGError err = reconfigure(what, YES, ^CGError(CGDisplayConfigRef config) {
@@ -577,7 +622,7 @@ static NSString *nameOf(NSString *key) {
     // Once mirroring has worked, tearing it down would scatter the windows, so
     // problems after that only pause KVMory until Stop.
     if (mismatch && !_established) {
-        if (_startedAt.timeIntervalSinceNow > -startTimeout) {
+        if (![self startupExpired]) {
             [self hold];
             return [self show:@"Preparing desktops..."];
         }
@@ -588,20 +633,25 @@ static NSString *nameOf(NSString *key) {
     }
     // Changing screens can pull windows off the desktops, so keep the last
     // mirrored layout until the screens are arranged again.
-    if (asleep || mismatch || needsChange) [self hold];
-    if (asleep || mismatch) {
+    if (mismatch) {
+        [self hold];
         // A pair still mirrored at another resolution has used up its tries.
         if (!unpair) _attempts = 0;
-        return [self show:asleep ? @"Waiting for displays to wake" : [NSString stringWithFormat:
+        return [self show:[NSString stringWithFormat:
             @"Waiting for a screen to return to %.0fx%.0f", mismatch.bounds.size.width, mismatch.bounds.size.height]];
+    }
+    NSDictionary *origins = nil;
+    if (!needsChange && (_restoringOrigins || connected == _pairs.count)) {
+        origins = [self originsOfOthers];
+        if (!origins) return [self waitForDisplays:@"Cannot read display positions"];
+        needsChange = [self otherScreensMoved:origins];
     }
     if (!needsChange) {
         _attempts = 0;
         _ready = connected == _pairs.count;
         if (_ready) {
             _established = YES;
-            // Follow changes the user makes to the other screens.
-            _otherOrigins = [self originsOfOthers] ?: _otherOrigins;
+            if (!_restoringOrigins) _otherOrigins = origins;
         }
         // macOS and apps can keep moving windows for a moment after the screens
         // change, even onto the built-in display while the monitors are away.
@@ -619,6 +669,7 @@ static NSString *nameOf(NSString *key) {
             }
         }
         if (_pending) return [self show:@"Checking window positions..."];
+        _restoringOrigins = NO;
         // Nobody can see the desktops with all monitors away, so only macOS
         // moves windows there; keep the layout from before. With one monitor,
         // also keep it while windows are missing, so they're tried again.
@@ -629,6 +680,7 @@ static NSString *nameOf(NSString *key) {
             _ready ? @"Mirroring" : state, (unsigned long)_failed];
         return [self show:state];
     }
+    [self hold];
     if (_attempts++ >= maxAttempts) {
         if (_established) return [self show:@"Couldn't arrange the screens; reconnect the monitors or choose Stop"];
         [self stop];
@@ -682,7 +734,7 @@ static NSString *nameOf(NSString *key) {
     for (NSRunningApplication *app in windowOwners(pairs))
         if (app.bundleIdentifier) names[app.bundleIdentifier] = app.localizedName ?: app.bundleIdentifier;
     // Switching Spaces on the KVM screens presses buttons in Mission Control.
-    names[@"com.apple.dock"] = @"Dock";
+    if ([verb isEqual:@"Start"]) names[@"com.apple.dock"] = @"Dock";
     NSArray *ids = names.allKeys;
     if (!ids.count || controlAllowed(ids, NO)) return action();
     [NSApp activate];
@@ -752,7 +804,7 @@ static NSString *nameOf(NSString *key) {
         return [self show:_pairs ? @"Still mirroring" : @"Not started"];
     }
     if (_pairs) return [self whenAllowed:_pairs verb:@"Stop" run:^{ [self stop]; }];
-    if (!selectedKeys().count) return [self chooseMonitors:nil];
+    if (_setup || !selectedKeys().count) return [self chooseMonitors:nil];
     NSArray *pairs = [self screens];
     if (!pairs) return [self startFailed];
     [self whenAllowed:pairs verb:@"Start" run:^{
@@ -777,6 +829,7 @@ static NSString *nameOf(NSString *key) {
     [self show:selectedKeys().count ? @"Ready" : @"Choose monitors first"];
     if (!selectedKeys().count) [self chooseMonitors:nil];
     NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t) {
+        if (self.pairs) self.spaces.dockAllowed = controlAllowed(@[@"com.apple.dock"], NO);
         [self sync];
     }];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
@@ -800,6 +853,24 @@ int main(int argc, const char **argv) {
             p.bounds = CGRectMake(-235, -1600, 2560, 1600);
             p.pixels = p.bounds.size;
             if (![p matchesSize:p.bounds.size pixels:p.pixels]) return 1;
+
+            App *app = [App new];
+            app.startedAt = [NSDate dateWithTimeIntervalSinceNow:-startTimeout - 1];
+            if (![app startupExpired]) return 1;
+            app.established = YES;
+            if ([app startupExpired]) return 1;
+
+            p.key = @"KVM";
+            app.pairs = @[p];
+            app.layout = @[[Placement new]];
+            app.otherOrigins = @{@"Other": [NSValue valueWithPoint:NSMakePoint(2560, 0)]};
+            NSDictionary *moved = @{@"Other": [NSValue valueWithPoint:NSZeroPoint]};
+            app.screensOnline = [NSSet setWithObjects:p.key, @"Other", nil];
+            [app noteOnlineScreens:app.screensOnline];
+            if ([app otherScreensMoved:moved] || app.pending) return 1;
+            [app noteOnlineScreens:[NSSet setWithObject:@"Other"]];
+            if (![app otherScreensMoved:moved] || [app otherScreensMoved:app.otherOrigins] ||
+                [app otherScreensMoved:@{}] || app.pending != app.layout) return 1;
             return 0;
         }
         [NSApplication sharedApplication];
@@ -812,8 +883,8 @@ int main(int argc, const char **argv) {
                 if (app.ready && !app.pending) break;
             }
             BOOL passed = app.ready && !app.pending && !app.failed;
-            [app stop];
-            return passed ? 0 : 1;
+            BOOL stopped = [app stop];
+            return passed && stopped ? 0 : 1;
         }
         NSApp.delegate = app;
         [NSApp run];
