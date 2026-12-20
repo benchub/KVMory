@@ -208,6 +208,7 @@ static NSString *identity(Display screen) {
 @property(strong) NSMenuItem *status, *toggle;
 @property(strong) NSArray<Pair *> *pairs;
 @property(strong) NSSet<NSString *> *screensOnline;
+@property(strong) NSDictionary<NSString *, NSValue *> *otherOrigins;
 @property(strong) id<NSObject> activity;
 @property(strong) SpaceSwitcher *spaces;
 @property(strong) NSWindow *setup;
@@ -270,6 +271,26 @@ static const NSTimeInterval startTimeout = 10;
         (_pairs ? @"KVM ..." : @"KVM"));
     _toggle.title = _gate ? @"Cancel" : (_pairs ? @"Stop" : @"Start");
     if (!_item) NSLog(@"%@", message);
+}
+
+// Where the screens KVMory doesn't manage are, including the built-in display.
+- (NSDictionary<NSString *, NSValue *> *)originsOfOthers {
+    NSMutableSet *ours = [NSMutableSet set];
+    for (Pair *p in _pairs) {
+        [ours addObject:p.key];
+        NSString *desktop = p.desktop ? identity(p.desktop.displayID) : nil;
+        if (desktop) [ours addObject:desktop];
+    }
+    NSMutableDictionary *origins = [NSMutableDictionary dictionary];
+    Display ids[32];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) return nil;
+    for (uint32_t i = 0; i < count; i++) {
+        NSString *key = identity(ids[i]);
+        if (key && ![ours containsObject:key] && !CGDisplayMirrorsDisplay(ids[i]))
+            origins[key] = [NSValue valueWithPoint:CGDisplayBounds(ids[i]).origin];
+    }
+    return origins;
 }
 
 // Keeps the last layout to put back once the screens are arranged again.
@@ -463,6 +484,7 @@ static NSString *nameOf(NSString *key) {
     _layout = nil;
     _logged = nil;
     _startedAt = NSDate.date;
+    _otherOrigins = [self originsOfOthers];
     _pending = capture(_pairs);
     if (!_pending) {
         _pairs = nil;
@@ -576,7 +598,11 @@ static NSString *nameOf(NSString *key) {
     if (!needsChange) {
         _attempts = 0;
         _ready = connected == _pairs.count;
-        if (_ready) _established = YES;
+        if (_ready) {
+            _established = YES;
+            // Follow changes the user makes to the other screens.
+            _otherOrigins = [self originsOfOthers] ?: _otherOrigins;
+        }
         // macOS and apps can keep moving windows for a moment after the screens
         // change, even onto the built-in display while the monitors are away.
         if (_pending) {
@@ -621,6 +647,16 @@ static NSString *nameOf(NSString *key) {
                 result = CGConfigureDisplayMirrorOfDisplay(config, monitor, source);
             }
             if (!result) result = CGConfigureDisplayOrigin(config, source, p.bounds.origin.x, p.bounds.origin.y);
+            if (result) return result;
+        }
+        // When the main monitor goes away, macOS can make another screen main and
+        // move it to (0,0), where a desktop belongs. The desktops only fit once
+        // that screen is back in its own place.
+        for (NSString *key in self.otherOrigins) {
+            Display other = [online[key] unsignedIntValue];
+            if (!other || CGDisplayMirrorsDisplay(other)) continue;
+            CGPoint origin = self.otherOrigins[key].pointValue;
+            CGError result = CGConfigureDisplayOrigin(config, other, origin.x, origin.y);
             if (result) return result;
         }
         return kCGErrorSuccess;

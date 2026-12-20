@@ -210,7 +210,11 @@ static void restore(NSArray<Placement *> *saved, BOOL virtual) {
     if (hidden) [NSThread sleepForTimeInterval:.2];
     attach(moving);
     for (Placement *p in moving) {
-        if (!p.element) continue;
+        if (!p.element) {
+            logEvent(@"Can't restore window %@ of %@: not available through Accessibility", p.number,
+                [NSRunningApplication runningApplicationWithProcessIdentifier:p.pid.intValue].localizedName);
+            continue;
+        }
         AXUIElementRef window = (__bridge AXUIElementRef)p.element;
         CGRect frame = p.frame;
         AXValueRef position = AXValueCreate(kAXValueCGPointType, &frame.origin);

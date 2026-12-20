@@ -47,7 +47,8 @@ screens and reapplies it when that combination returns. KVMory saves its own
 arrangement for the combinations that include its desktops: all monitors,
 some, or none. When the KVM switches, the desktops then stay where they are and
 the monitors come back already mirrored. Your arrangement without KVMory is
-not changed. macOS learns each combination the first time it happens while
+not changed. If macOS moves a monitor that isn't on the KVM when the others go
+away, KVMory puts that monitor back where it was too. macOS learns each combination the first time it happens while
 KVMory is running, so the first switch away and back can still move some
 windows. If windows move, even onto the built-in display while the monitors
 are away, KVMory puts them back within a few seconds. This excludes
