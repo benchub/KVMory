@@ -1,0 +1,786 @@
+#import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <dlfcn.h>
+
+// Private CoreGraphics classes, resolved at runtime.
+@interface CGVirtualDisplayDescriptor : NSObject
+@property(copy) NSString *name;
+@property uint32_t vendorID, productID, serialNum, maxPixelsWide, maxPixelsHigh;
+@property CGSize sizeInMillimeters;
+@property CGPoint whitePoint, redPrimary, greenPrimary, bluePrimary;
+@property(strong) dispatch_queue_t queue;
+@end
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(uint32_t)w height:(uint32_t)h refreshRate:(double)hz;
+@end
+@interface CGVirtualDisplaySettings : NSObject
+@property uint32_t hiDPI;
+@property(copy) NSArray *modes;
+@end
+@interface CGVirtualDisplay : NSObject
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@property(readonly) CGDirectDisplayID displayID;
+@end
+
+typedef CGDirectDisplayID Display;
+
+static const uint32_t desktopVendor = 0xF0F0;
+
+// WindowServer exposes additional modes omitted by CGDisplayCopyAllDisplayModes.
+typedef struct {
+    uint32_t number, flags, width, height;
+    uint32_t reserved[48];
+    float scale;
+} ServerMode;
+
+// Display changes are hard to reconstruct afterwards, so KVMory logs them to
+// KVMory.log in the user's temporary folder.
+static void logEvent(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void logEvent(NSString *format, ...) {
+    static FILE *file;
+    static NSDateFormatter *clock;
+    if (!file) {
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"KVMory.log"];
+        NSDictionary *info = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+        if (!(file = fopen(path.fileSystemRepresentation, info.fileSize > (5 << 20) ? "w" : "a"))) return;
+        clock = [NSDateFormatter new];
+        clock.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
+    }
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    fprintf(file, "%s %s\n", [clock stringFromDate:NSDate.date].UTF8String, line.UTF8String);
+    fflush(file);
+}
+
+// macOS saves an arrangement for each set of connected screens and reapplies it
+// whenever that set comes back, such as when the KVM removes one monitor. Saving
+// ours keeps the desktops from moving then. Sets without KVMory's desktops are
+// unaffected. If saving fails, the change lasts until KVMory quits.
+static CGError reconfigure(NSString *what, BOOL save, CGError (^change)(CGDisplayConfigRef config)) {
+    CGConfigureOption options[] = {kCGConfigurePermanently, kCGConfigureForAppOnly};
+    CGError err = kCGErrorFailure;
+    for (int i = save ? 0 : 1; i < 2; i++) {
+        CGDisplayConfigRef config = NULL;
+        if ((err = CGBeginDisplayConfiguration(&config))) break;
+        // Don't call CGConfigureDisplayFadeEffect: WindowServer rejects any change
+        // that includes a fade with kCGErrorNotImplemented (1006).
+        if ((err = change(config))) {
+            CGCancelDisplayConfiguration(config);
+            logEvent(@"%@: error %d", what, err);
+            break;
+        }
+        err = CGCompleteDisplayConfiguration(config, options[i]);
+        logEvent(@"%@ (%@): error %d", what, i ? @"this session" : @"saved", err);
+        if (!err) break;
+    }
+    return err;
+}
+
+static BOOL selectExactMode(Display source, CGSize size, CGSize pixels, BOOL save) {
+    CGError (*countModes)(Display, int *) = dlsym(RTLD_DEFAULT, "CGSGetNumberOfDisplayModes");
+    CGError (*describe)(Display, int, ServerMode *, int) =
+        dlsym(RTLD_DEFAULT, "CGSGetDisplayModeDescriptionOfLength");
+    CGError (*configure)(CGDisplayConfigRef, Display, uint32_t) =
+        dlsym(RTLD_DEFAULT, "CGSConfigureDisplayMode");
+    int count = 0;
+    if (!countModes || !describe || !configure || countModes(source, &count)) return NO;
+    for (int i = 0; i < count; i++) {
+        ServerMode mode = {0};
+        if (describe(source, i, &mode, sizeof(mode)) ||
+            mode.width != size.width || mode.height != size.height ||
+            mode.width * mode.scale != pixels.width || mode.height * mode.scale != pixels.height)
+            continue;
+        uint32_t number = mode.number;
+        NSString *what = [NSString stringWithFormat:@"Display %u: server mode %u", source, number];
+        if (!reconfigure(what, save, ^CGError(CGDisplayConfigRef config) { return configure(config, source, number); }))
+            return YES;
+    }
+    return NO;
+}
+
+static NSString *identity(Display screen) {
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(screen);
+    if (!uuid) return nil;
+    NSString *value = CFBridgingRelease(CFUUIDCreateString(NULL, uuid));
+    CFRelease(uuid);
+    return value;
+}
+
+@interface Pair : NSObject
+@property(copy) NSString *key;
+@property CGRect bounds;
+@property CGSize mm, pixels;
+@property double hz;
+@property NSUInteger modeTries;
+@property(strong) CGVirtualDisplay *desktop;
+@end
+
+@implementation Pair
+- (BOOL)matchesSize:(CGSize)size pixels:(CGSize)pixels {
+    return CGSizeEqualToSize(size, _bounds.size) && CGSizeEqualToSize(pixels, _pixels);
+}
+
+- (BOOL)matchesMode:(CGDisplayModeRef)mode {
+    return mode && [self matchesSize:CGSizeMake(CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode))
+                              pixels:CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode))];
+}
+
+- (BOOL)matchesDisplay:(Display)screen {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(screen);
+    BOOL matches = [self matchesMode:mode] && CGSizeEqualToSize(CGDisplayBounds(screen).size, _bounds.size);
+    if (mode) CGDisplayModeRelease(mode);
+    return matches;
+}
+
+// Returns whether the desktop has the monitor's resolution, after asking for it
+// if not. A new desktop has no mode for a moment, and WindowServer can apply a
+// new mode after the change returns, so callers check again later.
+- (BOOL)prepareDesktop {
+    Display source = _desktop.displayID;
+    if ([self matchesDisplay:source]) {
+        _modeTries = 0;
+        return YES;
+    }
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(source);
+    CGRect bounds = CGDisplayBounds(source);
+    logEvent(@"Display %u is %zux%zu (%zux%zu pixels) at %@%@", source,
+        current ? CGDisplayModeGetWidth(current) : 0, current ? CGDisplayModeGetHeight(current) : 0,
+        current ? CGDisplayModeGetPixelWidth(current) : 0, current ? CGDisplayModeGetPixelHeight(current) : 0,
+        NSStringFromRect(bounds), CGDisplayIsInMirrorSet(source) ? @", mirrored" : @"");
+    if (!current) return NO;
+    CGDisplayModeRelease(current);
+    if (CGDisplayIsInMirrorSet(source)) return NO;
+    // Alternate with a change for this session only, in case saving doesn't apply it.
+    BOOL save = _modeTries++ % 2 == 0;
+    NSString *what = [NSString stringWithFormat:@"Display %u: mode %.0fx%.0f", source,
+        _bounds.size.width, _bounds.size.height];
+    NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    for (int pass = 0; pass < 2; pass++) {
+        NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(source,
+            pass ? (__bridge CFDictionaryRef)options : NULL));
+        for (id entry in modes) {
+            CGDisplayModeRef mode = (__bridge CGDisplayModeRef)entry;
+            if ([self matchesMode:mode] && !reconfigure(what, save, ^CGError(CGDisplayConfigRef config) {
+                    return CGConfigureDisplayWithDisplayMode(config, source, mode, NULL);
+                }))
+                return [self matchesDisplay:source];
+        }
+    }
+    return selectExactMode(source, _bounds.size, _pixels, save) && [self matchesDisplay:source];
+}
+
+- (BOOL)create:(uint32_t)slot {
+    CGVirtualDisplayDescriptor *d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+    d.name = [NSString stringWithFormat:@"KVMory %u", slot];
+    d.queue = dispatch_get_main_queue();
+    d.vendorID = desktopVendor;
+    d.productID = 100 + slot;
+    d.serialNum = slot;
+    d.sizeInMillimeters = _mm;
+    d.maxPixelsWide = _pixels.width;
+    d.maxPixelsHigh = _pixels.height;
+    d.whitePoint = CGPointMake(.3127, .3290);
+    d.redPrimary = CGPointMake(.64, .33);
+    d.greenPrimary = CGPointMake(.30, .60);
+    d.bluePrimary = CGPointMake(.15, .06);
+    CGVirtualDisplaySettings *settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+    BOOL retina = _pixels.width == 2 * _bounds.size.width;
+    CGVirtualDisplayMode *mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc]
+        initWithWidth:_bounds.size.width height:_bounds.size.height refreshRate:_hz];
+    if (!d || !settings || !mode) return NO;
+    settings.hiDPI = retina;
+    settings.modes = @[mode];
+    _desktop = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
+    return [_desktop applySettings:settings] && _desktop.displayID;
+}
+@end
+
+#import "Windows.m"
+#import "Spaces.m"
+
+@interface App : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property(strong) NSArray<Placement *> *pending, *layout;
+@property NSUInteger failed, restores, settled;
+@property(strong) NSStatusItem *item;
+@property(strong) NSMenuItem *status, *toggle;
+@property(strong) NSArray<Pair *> *pairs;
+@property(strong) NSSet<NSString *> *screensOnline;
+@property(strong) id<NSObject> activity;
+@property(strong) SpaceSwitcher *spaces;
+@property(strong) NSWindow *setup;
+@property(strong) NSArray<NSButton *> *boxes;
+@property(strong) NSTimer *gate;
+@property(strong) NSDate *startedAt;
+@property(copy) NSString *waiting, *logged;
+@property NSUInteger attempts, changes;
+@property BOOL ready, established;
+- (void)displaysChanged:(BOOL)done;
+@end
+
+// CoreGraphics can report changes on another thread.
+static void displaysChanged(Display display, CGDisplayChangeSummaryFlags flags, void *context) {
+    App *app = (__bridge App *)context;
+    BOOL done = !(flags & kCGDisplayBeginConfigurationFlag);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        logEvent(@"Display %u changed (flags 0x%x)", display, flags);
+        [app displaysChanged:done];
+    });
+}
+
+static NSString *describe(Display screen) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(screen);
+    CGRect bounds = CGDisplayBounds(screen);
+    NSString *text = [NSString stringWithFormat:@"%u %.0fx%.0f@(%.0f,%.0f) %zux%zupx mirrors %u%@", screen,
+        bounds.size.width, bounds.size.height, bounds.origin.x, bounds.origin.y,
+        mode ? CGDisplayModeGetPixelWidth(mode) : 0, mode ? CGDisplayModeGetPixelHeight(mode) : 0,
+        CGDisplayMirrorsDisplay(screen), CGDisplayIsAsleep(screen) ? @" asleep" : @""];
+    if (mode) CGDisplayModeRelease(mode);
+    return text;
+}
+
+static const NSUInteger maxAttempts = 8;
+// A new desktop can take a few seconds to accept its resolution.
+static const NSTimeInterval startTimeout = 10;
+
+@implementation App
+// Runs before the next snapshot could record windows that macOS moved while
+// the screens changed. A KVM can drop one monitor well under a second before
+// the other, so check soon: putting the desktops back while that set of
+// screens exists saves it for next time.
+- (void)displaysChanged:(BOOL)done {
+    if (!_pairs) return;
+    [self hold];
+    if (!done || !_established) return;
+    NSUInteger change = ++_changes;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{
+        if (change == self.changes) [self sync];
+    });
+}
+
+- (void)show:(NSString *)message {
+    if (_gate) message = _waiting;
+    if (![message isEqual:_status.title]) logEvent(@"Status: %@", message);
+    _status.title = message;
+    _item.button.toolTip = message;
+    _item.button.title = _gate ? @"KVM ?" : (_ready && !_pending ?
+        [NSString stringWithFormat:@"KVM %lu/%lu", (unsigned long)_pairs.count, (unsigned long)_pairs.count] :
+        (_pairs ? @"KVM ..." : @"KVM"));
+    _toggle.title = _gate ? @"Cancel" : (_pairs ? @"Stop" : @"Start");
+    if (!_item) NSLog(@"%@", message);
+}
+
+// Keeps the last layout to put back once the screens are arranged again.
+- (void)hold {
+    if (!_pending) _pending = _layout;
+    _restores = _settled = 0;
+}
+
+- (void)stop {
+    CGDisplayRemoveReconfigurationCallback(displaysChanged, (__bridge void *)self);
+    if (_activity) [NSProcessInfo.processInfo endActivity:_activity];
+    _activity = nil;
+    NSArray *saved = _pending ?: (_established ? capture(_pairs) : nil);
+    _pending = _layout = nil;
+    _ready = _established = NO;
+    // Releasing the sources tears down their temporary mirror sets.
+    for (Pair *p in _pairs) p.desktop = nil;
+    [_spaces stop];
+    _pairs = nil;
+    logEvent(@"Stopping; restoring %lu windows", (unsigned long)saved.count);
+    if (saved.count) {
+        [NSThread sleepForTimeInterval:.8];
+        // macOS and apps can keep moving windows for a moment after the desktops go away.
+        NSUInteger moved = saved.count;
+        for (int pass = 1; pass <= 3 && moved; pass++) {
+            restore(saved, NO);
+            [NSThread sleepForTimeInterval:.5];
+            moved = missing(saved, NO);
+            logEvent(@"Restore pass %d: %lu windows not restored", pass, (unsigned long)moved);
+        }
+        if (moved) return [self show:@"Stopped; some windows could not be restored"];
+    }
+    [self show:@"Stopped"];
+}
+
+static NSString *const selectionKey = @"Displays", *const namesKey = @"DisplayNames";
+
+static NSArray<NSString *> *selectedKeys(void) {
+    NSArray *keys = [NSUserDefaults.standardUserDefaults stringArrayForKey:selectionKey];
+    return [keys ?: @[] sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static NSString *nameOf(NSString *key) {
+    return [NSUserDefaults.standardUserDefaults dictionaryForKey:namesKey][key] ?: key;
+}
+
+// Pairs for the chosen monitors, in a fixed order: each desktop's slot, and so
+// its identity to macOS, depends only on the selection, not on which screens
+// happen to be connected.
+- (NSArray<Pair *> *)screens {
+    NSArray<NSString *> *keys = selectedKeys();
+    if (!keys.count) {
+        [self show:@"Choose monitors first"];
+        return nil;
+    }
+    NSMutableDictionary<NSString *, Pair *> *found = [NSMutableDictionary dictionary];
+    for (NSScreen *screen in NSScreen.screens) {
+        Display id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        NSString *key = identity(id);
+        if (![keys containsObject:key]) continue;
+        if (CGDisplayIsInMirrorSet(id)) {
+            [self show:[NSString stringWithFormat:@"Turn off mirroring for %@ first", nameOf(key)]];
+            return nil;
+        }
+        Pair *p = [Pair new];
+        p.key = key;
+        p.bounds = CGDisplayBounds(id);
+        p.mm = CGDisplayScreenSize(id);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
+        if (!mode || CGDisplayRotation(id) != 0) {
+            if (mode) CGDisplayModeRelease(mode);
+            [self show:[NSString stringWithFormat:@"%@ must not be rotated", nameOf(key)]];
+            return nil;
+        }
+        p.pixels = CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+        p.hz = CGDisplayModeGetRefreshRate(mode) ?: 60;
+        CGDisplayModeRelease(mode);
+        found[key] = p;
+    }
+    NSMutableArray<Pair *> *pairs = [NSMutableArray array];
+    NSMutableArray<NSString *> *absent = [NSMutableArray array];
+    for (NSString *key in keys) {
+        if (found[key]) [pairs addObject:found[key]];
+        else [absent addObject:nameOf(key)];
+    }
+    if (absent.count) {
+        [self show:[NSString stringWithFormat:@"Connect %@ first", [absent componentsJoinedByString:@" and "]]];
+        return nil;
+    }
+    return pairs;
+}
+
+- (void)chooseMonitors:(id)sender {
+    if (_pairs || _gate) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Stop KVMory first";
+        alert.informativeText = @"Monitors can only be chosen while KVMory is stopped.";
+        [NSApp activate];
+        [alert runModal];
+        return;
+    }
+    if (_setup) {
+        [NSApp activate];
+        return [_setup makeKeyAndOrderFront:nil];
+    }
+    NSMutableDictionary *names = [[NSUserDefaults.standardUserDefaults dictionaryForKey:namesKey] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *details = [NSMutableDictionary dictionary];
+    for (NSScreen *screen in NSScreen.screens) {
+        Display id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        NSString *key = identity(id);
+        if (!key || CGDisplayIsBuiltin(id) || CGDisplayVendorNumber(id) == desktopVendor) continue;
+        names[key] = screen.localizedName;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
+        CGRect b = CGDisplayBounds(id);
+        details[key] = [NSString stringWithFormat:@"%.0f×%.0f, %zu×%zu pixels",
+            b.size.width, b.size.height, mode ? CGDisplayModeGetPixelWidth(mode) : 0,
+            mode ? CGDisplayModeGetPixelHeight(mode) : 0];
+        if (mode) CGDisplayModeRelease(mode);
+        [keys addObject:key];
+    }
+    for (NSString *key in selectedKeys())
+        if (![keys containsObject:key]) {
+            [keys addObject:key];
+            details[key] = @"not connected";
+        }
+    [NSUserDefaults.standardUserDefaults setObject:names forKey:namesKey];
+
+    NSStackView *stack = [NSStackView new];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10;
+    stack.edgeInsets = NSEdgeInsetsMake(20, 20, 20, 20);
+    NSTextField *intro = [NSTextField wrappingLabelWithString:
+        @"Choose the monitors connected through the KVM. KVMory keeps a virtual desktop at each one's "
+        @"current resolution, so windows stay put when the KVM switches away. Other monitors are left alone."];
+    intro.preferredMaxLayoutWidth = 420;
+    [stack addArrangedSubview:intro];
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
+    NSArray *selected = selectedKeys();
+    for (NSString *key in keys) {
+        NSString *title = [NSString stringWithFormat:@"%@ (%@)", names[key] ?: key, details[key]];
+        NSButton *box = [NSButton checkboxWithTitle:title target:nil action:NULL];
+        box.identifier = key;
+        box.state = [selected containsObject:key] ? NSControlStateValueOn : NSControlStateValueOff;
+        [boxes addObject:box];
+        [stack addArrangedSubview:box];
+    }
+    if (!keys.count) [stack addArrangedSubview:[NSTextField labelWithString:@"No external monitors are connected."]];
+    NSButton *save = [NSButton buttonWithTitle:@"Save" target:self action:@selector(saveMonitors:)];
+    save.keyEquivalent = @"\r";
+    [stack addArrangedSubview:save];
+    [stack setCustomSpacing:20 afterView:stack.arrangedSubviews[stack.arrangedSubviews.count - 2]];
+    _boxes = boxes;
+
+    _setup = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 200)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    _setup.title = @"KVMory Monitors";
+    _setup.releasedWhenClosed = NO;
+    _setup.delegate = self;
+    _setup.contentView = stack;
+    [_setup center];
+    [NSApp activate];
+    [_setup makeKeyAndOrderFront:nil];
+}
+
+- (void)saveMonitors:(id)sender {
+    NSMutableArray *keys = [NSMutableArray array];
+    for (NSButton *box in _boxes)
+        if (box.state == NSControlStateValueOn) [keys addObject:box.identifier];
+    [NSUserDefaults.standardUserDefaults setObject:keys forKey:selectionKey];
+    logEvent(@"Chose monitors: %@", [keys componentsJoinedByString:@", "]);
+    [_setup close];
+    [self show:keys.count ? @"Ready" : @"Choose monitors first"];
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    if (note.object == _setup) {
+        _setup = nil;
+        _boxes = nil;
+    }
+}
+
+- (void)start {
+    _pairs = [self screens];
+    if (!_pairs) return;
+    _attempts = 0;
+    _failed = 0;
+    _restores = _settled = 0;
+    _layout = nil;
+    _logged = nil;
+    _startedAt = NSDate.date;
+    _pending = capture(_pairs);
+    if (!_pending) {
+        _pairs = nil;
+        return [self show:@"Cannot read window positions on this macOS"];
+    }
+    logEvent(@"Starting; captured %lu windows", (unsigned long)_pending.count);
+    CGDisplayRegisterReconfigurationCallback(displaysChanged, (__bridge void *)self);
+    // App Nap could delay the once-a-second check after a KVM switch.
+    _activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                             reason:@"Keeping monitors mirrored"];
+    uint32_t slot = 0;
+    for (Pair *p in _pairs) {
+        if (![p create:++slot]) {
+            [self stop];
+            return [self show:@"Could not create virtual displays"];
+        }
+        logEvent(@"Created desktop %u for %@", p.desktop.displayID, p.key);
+    }
+    if (!_spaces) _spaces = [SpaceSwitcher new];
+    [_spaces startWithPairs:_pairs];
+    [self show:@"Preparing desktops..."];
+    // Until the desktops have their resolutions, macOS shows them as it last
+    // saw them, which can squeeze windows. Start changing them soon.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ [self sync]; });
+}
+
+- (void)sync {
+    if (!_pairs) return;
+    _ready = NO;
+    // Mirror followers disappear from NSScreen but remain online.
+    Display ids[32];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess)
+        return [self show:@"Cannot read displays; retrying"];
+    NSMutableDictionary *online = [NSMutableDictionary dictionary];
+    for (uint32_t i = 0; i < count; i++) {
+        NSString *key = identity(ids[i]);
+        if (key) online[key] = @(ids[i]);
+    }
+    NSSet *screens = [NSSet setWithArray:online.allKeys];
+    // Each set of screens gets its own tries, so a KVM switch retries a stuck one.
+    if (![screens isEqual:_screensOnline]) _attempts = 0;
+    _screensOnline = screens;
+    NSMutableArray *states = [NSMutableArray array];
+    for (Pair *p in _pairs) {
+        Display monitor = [online[p.key] unsignedIntValue];
+        [states addObject:[NSString stringWithFormat:@"monitor %@, desktop %@",
+            monitor ? describe(monitor) : @"away", describe(p.desktop.displayID)]];
+    }
+    NSString *summary = [states componentsJoinedByString:@"; "];
+    if (![summary isEqual:_logged]) logEvent(@"Screens: %@", summary);
+    _logged = summary;
+    unsigned connected = 0;
+    BOOL needsChange = NO, asleep = NO;
+    Pair *mismatch = nil;
+    Display unpair = kCGNullDirectDisplay;
+    for (Pair *p in _pairs) {
+        Display source = p.desktop.displayID;
+        if (!CGDisplayIsOnline(source)) {
+            [self hold];
+            return [self show:@"Waiting for virtual desktops"];
+        }
+        // Sleeping displays report no mirrors until they wake.
+        if (CGDisplayIsAsleep(source)) {
+            asleep = YES;
+            break;
+        }
+        Display monitor = [online[p.key] unsignedIntValue];
+        if ((monitor && ![p matchesDisplay:monitor]) || ![p prepareDesktop]) {
+            mismatch = p;
+            if (monitor && CGDisplayMirrorsDisplay(monitor) == source) unpair = monitor;
+            break;
+        }
+        if (monitor) {
+            connected++;
+            if (CGDisplayMirrorsDisplay(monitor) != source) needsChange = YES;
+        }
+        if (!CGRectEqualToRect(CGDisplayBounds(source), p.bounds)) needsChange = YES;
+    }
+    // A saved arrangement can mirror a monitor and its desktop at another
+    // resolution, which can't be fixed while they're mirrored. Separate them first.
+    if (unpair && _attempts++ < maxAttempts) {
+        [self hold];
+        NSString *what = [NSString stringWithFormat:@"Display %u: stop mirroring", unpair];
+        CGError err = reconfigure(what, YES, ^CGError(CGDisplayConfigRef config) {
+            return CGConfigureDisplayMirrorOfDisplay(config, unpair, kCGNullDirectDisplay);
+        });
+        return [self show:err ? [NSString stringWithFormat:@"Display error %d; retrying", err] : @"Arranging screens..."];
+    }
+    // Once mirroring has worked, tearing it down would scatter the windows, so
+    // problems after that only pause KVMory until Stop.
+    if (mismatch && !_established) {
+        if (_startedAt.timeIntervalSinceNow > -startTimeout) {
+            [self hold];
+            return [self show:@"Preparing desktops..."];
+        }
+        [self stop];
+        return [self show:[NSString stringWithFormat:
+            @"Stopped: need %.0fx%.0f desktop, %.0fx%.0f pixels", mismatch.bounds.size.width,
+            mismatch.bounds.size.height, mismatch.pixels.width, mismatch.pixels.height]];
+    }
+    // Changing screens can pull windows off the desktops, so keep the last
+    // mirrored layout until the screens are arranged again.
+    if (asleep || mismatch || needsChange) [self hold];
+    if (asleep || mismatch) {
+        // A pair still mirrored at another resolution has used up its tries.
+        if (!unpair) _attempts = 0;
+        return [self show:asleep ? @"Waiting for displays to wake" : [NSString stringWithFormat:
+            @"Waiting for a screen to return to %.0fx%.0f", mismatch.bounds.size.width, mismatch.bounds.size.height]];
+    }
+    if (!needsChange) {
+        _attempts = 0;
+        _ready = connected == _pairs.count;
+        if (_ready) _established = YES;
+        // macOS and apps can keep moving windows for a moment after the screens
+        // change, even onto the built-in display while the monitors are away.
+        if (_pending) {
+            NSUInteger moved = missing(_pending, YES);
+            if (moved && _restores < 3) {
+                _restores++;
+                _settled = 0;
+                logEvent(@"Restoring %lu of %lu windows", (unsigned long)moved, (unsigned long)_pending.count);
+                restore(_pending, YES);
+            } else if (moved || ++_settled >= 3) {
+                _failed = moved;
+                _pending = nil;
+                logEvent(@"Done restoring; %lu windows missing or displaced", (unsigned long)_failed);
+            }
+        }
+        if (_pending) return [self show:@"Checking window positions..."];
+        // Nobody can see the desktops with all monitors away, so only macOS
+        // moves windows there; keep the layout from before. With one monitor,
+        // also keep it while windows are missing, so they're tried again.
+        if (connected == self.pairs.count || (connected && !_failed)) _layout = snapshot(_pairs) ?: _layout;
+        NSString *state = _ready ? @"All desktops mirrored at original resolutions" :
+            [NSString stringWithFormat:@"Keeping desktops (monitors: %u/%lu)", connected, (unsigned long)_pairs.count];
+        if (_failed) state = [NSString stringWithFormat:@"%@; %lu windows not restored",
+            _ready ? @"Mirroring" : state, (unsigned long)_failed];
+        return [self show:state];
+    }
+    if (_attempts++ >= maxAttempts) {
+        if (_established) return [self show:@"Couldn't arrange the screens; reconnect the monitors or choose Stop"];
+        [self stop];
+        return [self show:@"Layout failed; stopped. Reconnect and start again."];
+    }
+    CGError err = reconfigure(@"Arrangement", YES, ^CGError(CGDisplayConfigRef config) {
+        BOOL addedMirror = NO;
+        for (Pair *p in self.pairs) {
+            Display source = p.desktop.displayID, monitor = [online[p.key] unsignedIntValue];
+            CGError result = kCGErrorSuccess;
+            if (monitor && CGDisplayMirrorsDisplay(monitor) != source) {
+                // Until it mirrors this desktop, the monitor still occupies the desktop's place.
+                if (addedMirror) continue;
+                addedMirror = YES;
+                logEvent(@"Mirroring display %u to desktop %u", monitor, source);
+                result = CGConfigureDisplayMirrorOfDisplay(config, monitor, source);
+            }
+            if (!result) result = CGConfigureDisplayOrigin(config, source, p.bounds.origin.x, p.bounds.origin.y);
+            if (result) return result;
+        }
+        return kCGErrorSuccess;
+    });
+    [self show:err ? [NSString stringWithFormat:@"Display error %d; retrying", err] : @"Arranging screens..."];
+}
+
+- (void)openSettings:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:
+        @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"]];
+}
+
+- (void)endGate {
+    [_gate invalidate];
+    _gate = nil;
+}
+
+// Moving windows needs access to each app that owns them. macOS only shows its
+// own prompt for apps the user already set to "Ask First" for KVMory, so the
+// first grant happens in System Settings. Run the action once access appears.
+- (void)whenAllowed:(NSArray<Pair *> *)pairs verb:(NSString *)verb run:(void (^)(void))action {
+    NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary dictionary];
+    for (NSRunningApplication *app in windowOwners(pairs))
+        if (app.bundleIdentifier) names[app.bundleIdentifier] = app.localizedName ?: app.bundleIdentifier;
+    // Switching Spaces on the KVM screens presses buttons in Mission Control.
+    names[@"com.apple.dock"] = @"Dock";
+    NSArray *ids = names.allKeys;
+    if (!ids.count || controlAllowed(ids, NO)) return action();
+    [NSApp activate];
+    controlAllowed(ids, YES);
+    _waiting = @"Waiting for permission";
+    __block NSUInteger ticks = 0;
+    __block BOOL explained = NO;
+    _gate = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t) {
+        if (controlAllowed(ids, NO)) {
+            [self endGate];
+            return action();
+        }
+        if (promptOpen()) return;
+        // Asking again is cheap (macOS dedupes it) and prompts for any app the
+        // user has just set to "Ask First".
+        if (++ticks % 3 == 0) controlAllowed(ids, YES);
+        if (explained || ticks < 3) return;
+        explained = YES;
+        NSMutableArray *blocked = [NSMutableArray array];
+        for (NSString *bundleID in ids)
+            if (!controlAllowed(@[bundleID], NO)) [blocked addObject:names[bundleID]];
+        [self explain:[blocked sortedArrayUsingSelector:@selector(localizedStandardCompare:)] verb:verb run:action];
+    }];
+    [self show:@""];
+}
+
+- (void)explain:(NSArray<NSString *> *)apps verb:(NSString *)verb run:(void (^)(void))action {
+    NSString *lower = verb.lowercaseString;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Allow KVMory in System Settings";
+    alert.informativeText = [NSString stringWithFormat:
+        @"KVMory needs permission to move the windows of %@. macOS doesn't show a prompt for this the first time.\n\n"
+        @"1. Click Open Settings.\n"
+        @"2. Click + below the list of apps and choose KVMory under Recently Requested.\n"
+        @"3. Click Override System Protections and confirm. Or click Choose Apps and add the apps above.\n\n"
+        @"KVMory will %@ as soon as it's allowed. If you %@ anyway, %@",
+        [apps componentsJoinedByString:@", "], lower, lower,
+        [verb isEqual:@"Start"] ? @"those windows end up on the MacBook's built-in display."
+                                : @"macOS decides where those windows go."];
+    [alert addButtonWithTitle:@"Open Settings"];
+    [alert addButtonWithTitle:[verb stringByAppendingString:@" Anyway"]];
+    [alert addButtonWithTitle:@"Cancel"];
+    [NSApp activate];
+    NSModalResponse response = [alert runModal];
+    if (response == NSAlertFirstButtonReturn) {
+        _waiting = @"Waiting for permission in System Settings";
+        [self openSettings:nil];
+        return [self show:@""];
+    }
+    [self endGate];
+    if (response == NSAlertSecondButtonReturn) return action();
+    [self show:_pairs ? @"Still mirroring" : @"Not started"];
+}
+
+- (void)startFailed {
+    _item.button.title = @"KVM !";
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"KVMory couldn't start";
+    alert.informativeText = _status.title;
+    [NSApp activate];
+    [alert runModal];
+}
+
+- (void)toggle:(id)sender {
+    if (_gate) {
+        [self endGate];
+        return [self show:_pairs ? @"Still mirroring" : @"Not started"];
+    }
+    if (_pairs) return [self whenAllowed:_pairs verb:@"Stop" run:^{ [self stop]; }];
+    if (!selectedKeys().count) return [self chooseMonitors:nil];
+    NSArray *pairs = [self screens];
+    if (!pairs) return [self startFailed];
+    [self whenAllowed:pairs verb:@"Start" run:^{
+        [self show:@"Checking displays and windows..."];
+        [self start];
+        if (!self.pairs) [self startFailed];
+    }];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    NSMenu *menu = [NSMenu new];
+    _status = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+    _toggle = [menu addItemWithTitle:@"Start" action:@selector(toggle:) keyEquivalent:@""];
+    _toggle.target = self;
+    [menu addItemWithTitle:@"Choose Monitors…" action:@selector(chooseMonitors:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Accessibility Settings…" action:@selector(openSettings:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Quit KVMory" action:@selector(terminate:) keyEquivalent:@"q"];
+    _item.menu = menu;
+    logEvent(@"Launched KVMory %@ (pid %d)",
+        NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"], getpid());
+    [self show:selectedKeys().count ? @"Ready" : @"Choose monitors first"];
+    if (!selectedKeys().count) [self chooseMonitors:nil];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t) {
+        [self sync];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [self stop];
+}
+@end
+
+int main(int argc, const char **argv) {
+    @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--check-layout")) {
+            Pair *p = [Pair new];
+            p.bounds = CGRectMake(-5355, -2160, 5120, 2160);
+            p.pixels = p.bounds.size;
+            if (![p matchesSize:p.bounds.size pixels:p.pixels] ||
+                [p matchesSize:CGSizeMake(1920, 810) pixels:CGSizeMake(1920, 810)] ||
+                [p matchesSize:CGSizeMake(2560, 1080) pixels:p.pixels] ||
+                [p matchesSize:p.bounds.size pixels:CGSizeMake(2560, 1080)]) return 1;
+            p.bounds = CGRectMake(-235, -1600, 2560, 1600);
+            p.pixels = p.bounds.size;
+            if (![p matchesSize:p.bounds.size pixels:p.pixels]) return 1;
+            return 0;
+        }
+        [NSApplication sharedApplication];
+        App *app = [App new];
+        if (argc == 2 && !strcmp(argv[1], "--live-test")) {
+            [app start];
+            for (int i = 0; i < 12 && app.pairs; i++) {
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1]];
+                [app sync];
+                if (app.ready && !app.pending) break;
+            }
+            BOOL passed = app.ready && !app.pending && !app.failed;
+            [app stop];
+            return passed ? 0 : 1;
+        }
+        NSApp.delegate = app;
+        [NSApp run];
+    }
+    return 0;
+}
