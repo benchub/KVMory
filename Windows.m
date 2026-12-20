@@ -8,6 +8,8 @@ static BOOL controlAllowed(NSArray<NSString *> *bundleIDs, BOOL prompt) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270300
     if (@available(macOS 27.3, *))
         options[(__bridge NSString *)kAXTrustedCheckOptionTargetBundleIdentifier] = bundleIDs;
+#else
+    (void)bundleIDs;  // Needs the 27.3 SDK; builds with older ones can't check per app.
 #endif
     return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
 }
